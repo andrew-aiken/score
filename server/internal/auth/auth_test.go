@@ -121,6 +121,28 @@ func TestGenerateCredentials_Team(t *testing.T) {
 	assertSinkConsumerDenied(t, claims)
 }
 
+func TestValidateTeam(t *testing.T) {
+	for _, team := range []string{"admin", "observer", "0", "1", "65535"} {
+		if err := ValidateTeam(team); err != nil {
+			t.Errorf("ValidateTeam(%q) = %v, want nil", team, err)
+		}
+	}
+
+	for _, team := range []string{"*", ">", "1.>", "1.*", "007", "+1", "-1", "65536", "Admin", " 1", ""} {
+		if err := ValidateTeam(team); err == nil {
+			t.Errorf("ValidateTeam(%q) = nil, want error", team)
+		}
+	}
+}
+
+func TestGenerateCredentials_InvalidTeam(t *testing.T) {
+	svc := newTestAuthService(t)
+
+	if _, err := svc.GenerateCredentials("test-user", "*"); err == nil {
+		t.Error("expected GenerateCredentials to reject team \"*\"")
+	}
+}
+
 // assertSinkConsumerDenied checks non-admin claims can't reach the server's sink consumer and hold no ack rights
 func assertSinkConsumerDenied(t *testing.T, claims *UserClaims) {
 	t.Helper()

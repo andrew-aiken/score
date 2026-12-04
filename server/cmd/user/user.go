@@ -24,6 +24,9 @@ func Add(natsAddress string, natsCreds string, username, team, password string, 
 	if team == "" {
 		return fmt.Errorf("team must not be empty")
 	}
+	if err := auth.ValidateTeam(team); err != nil {
+		return err
+	}
 	if password == "" {
 		return fmt.Errorf("password must not be empty")
 	}

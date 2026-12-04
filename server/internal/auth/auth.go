@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/nats-io/jwt/v2"
@@ -56,8 +57,26 @@ func NewNATSAuthService(accountSeed, accountPubKey string) (*NATSAuthService, er
 	}, nil
 }
 
+// ValidateTeam reports whether team is "admin", "observer", or a team number (0-65535)
+func ValidateTeam(team string) error {
+	if team == "admin" || team == "observer" {
+		return nil
+	}
+
+	n, err := strconv.ParseUint(team, 10, 16)
+	if err != nil || strconv.FormatUint(n, 10) != team {
+		return fmt.Errorf("invalid team %q: must be \"admin\", \"observer\", or a team number (0-65535)", team)
+	}
+
+	return nil
+}
+
 // GenerateCredentials creates NATS credentials for a user with team-based permissions
 func (s *NATSAuthService) GenerateCredentials(userID string, team string) (*Credentials, error) {
+	if err := ValidateTeam(team); err != nil {
+		return nil, err
+	}
+
 	// Create a new user keypair
 	userKP, err := nkeys.CreateUser()
 	if err != nil {
