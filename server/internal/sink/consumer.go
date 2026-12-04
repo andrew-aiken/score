@@ -20,9 +20,14 @@ const (
 	consumerName = "results-watcher"
 	fetchBatch   = 100
 	fetchWait    = 5 * time.Second
+	// retryDelay is how long NATS waits before redelivering a batch that failed to insert
+	retryDelay = 5 * time.Second
+	// fetchErrorDelay pauses after an unexpected fetch error so a persistent failure doesn't spin
+	fetchErrorDelay = time.Second
 )
 
-// Consume binds to the durable "results-watcher" pull consumer on the "results" stream and inserts every message into sqlite database
+// Consume binds to the durable "results-watcher" pull consumer on the "results" stream and inserts every message into sqlite database.
+// Fetch and insert failures are retried, so it only returns an error if the consumer can't be bound
 func Consume(ctx context.Context, js nats.JetStreamContext, db *DB) (err error) {
 	sub, err := js.PullSubscribe("", "", nats.Bind(streamName, consumerName))
 	if err != nil {
@@ -34,6 +39,8 @@ func Consume(ctx context.Context, js nats.JetStreamContext, db *DB) (err error) 
 			err = natsUnsubErr
 		}
 	}()
+
+	ensureUnlimitedRedelivery(js)
 
 	for {
 		if ctx.Err() != nil {
@@ -48,16 +55,43 @@ func Consume(ctx context.Context, js nats.JetStreamContext, db *DB) (err error) 
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
-			return err
+
+			slog.Error("Failed to fetch results, retrying", "error", err.Error())
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(fetchErrorDelay):
+			}
+			continue
 		}
 
-		if err := insertBatch(ctx, db, msgs); err != nil {
-			return err
-		}
+		insertBatch(ctx, db, msgs)
 	}
 }
 
-func insertBatch(ctx context.Context, db *DB, msgs []*nats.Msg) error {
+// ensureUnlimitedRedelivery migrates consumers created with a MaxDeliver limit, inserts are idempotent so redelivery is always safe
+func ensureUnlimitedRedelivery(js nats.JetStreamContext) {
+	info, err := js.ConsumerInfo(streamName, consumerName)
+	if err != nil {
+		slog.Warn("Unable to read results consumer config", "error", err.Error())
+		return
+	}
+	if info.Config.MaxDeliver == -1 {
+		return
+	}
+
+	cfg := info.Config
+	cfg.MaxDeliver = -1
+	if _, err := js.UpdateConsumer(streamName, &cfg); err != nil {
+		slog.Warn("Unable to remove the results consumer redelivery limit, results may be dropped after repeated failures", "max_deliver", info.Config.MaxDeliver, "error", err.Error())
+		return
+	}
+
+	slog.Info("Removed results consumer redelivery limit", "previous_max_deliver", info.Config.MaxDeliver)
+}
+
+// insertBatch stores msgs and acks them; if the insert fails they are nak'd so NATS redelivers them later
+func insertBatch(ctx context.Context, db *DB, msgs []*nats.Msg) {
 	slog.Debug("Inserting batch of records", "length", len(msgs))
 
 	rows := make([]Row, 0, len(msgs))
@@ -108,7 +142,13 @@ func insertBatch(ctx context.Context, db *DB, msgs []*nats.Msg) error {
 	}
 
 	if err := db.InsertBatch(ctx, rows); err != nil {
-		return err
+		slog.Error("Failed to insert results batch, will be redelivered", "rows", len(rows), "retry_in", retryDelay, "error", err.Error())
+		for _, msg := range toAck {
+			if err := msg.NakWithDelay(retryDelay); err != nil {
+				slog.Error("Failed to nak message", "subject", msg.Subject, "error", err.Error())
+			}
+		}
+		return
 	}
 
 	for _, msg := range toAck {
@@ -116,8 +156,6 @@ func insertBatch(ctx context.Context, db *DB, msgs []*nats.Msg) error {
 			slog.Error("Failed to ack message after insert", "subject", msg.Subject, "error", err.Error())
 		}
 	}
-
-	return nil
 }
 
 // parseSubject extracts the team ID and check name from a subject

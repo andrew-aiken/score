@@ -62,7 +62,7 @@ func TestServerWithResultsDB(t *testing.T) {
 		DeliverPolicy: nats.DeliverAllPolicy,
 		AckPolicy:     nats.AckExplicitPolicy,
 		AckWait:       30 * time.Second,
-		MaxDeliver:    5,
+		MaxDeliver:    -1,
 		MaxAckPending: 500,
 	}); err != nil {
 		t.Fatalf("Failed to create results-watcher consumer: %v", err)
