@@ -148,9 +148,14 @@ func Server(args ServerArgs) (err error) {
 
 	mux := routes.SetupRoutes(h, *authMiddleware)
 
+	handler, err := middleware.SecurityHeaders(args.NatsPublicURL, mux)
+	if err != nil {
+		return err
+	}
+
 	server := &http.Server{
 		Addr:         "0.0.0.0:" + strconv.Itoa(cfg.HttpPort),
-		Handler:      mux,
+		Handler:      handler,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
