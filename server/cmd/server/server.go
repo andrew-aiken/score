@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -132,8 +133,22 @@ func Server(args ServerArgs) (err error) {
 	}()
 
 	// Watch for check updates in background
-	go monitorChecks(kvWatcher, cronScheduler, natsClient.NatsConn)
+	watcherErrCh := make(chan error, 1)
+	go func() {
+		watcherErrCh <- monitorChecks(kvWatcher, cronScheduler, natsClient.NatsConn)
+	}()
 	slog.Info("Watching KV for check changes")
+
+	// Restore the scoring on/off state from before a restart
+	scoringEnabled, err := nats.GetScoringEnabled(kv)
+	if err != nil {
+		slog.Error("Failed to read scoring state", "error", err.Error())
+		return err
+	}
+	if scoringEnabled {
+		cronScheduler.Start()
+		slog.Info("Restored scoring state", "enabled", scoringEnabled)
+	}
 
 	// Create handler
 	h := &handlers.Handler{
@@ -185,6 +200,9 @@ func Server(args ServerArgs) (err error) {
 			return err
 		}
 		return nil
+	case err := <-watcherErrCh:
+		slog.Error("Check watcher stopped", "error", err.Error())
+		return err
 	case sig := <-sigChan:
 		slog.Info("Received shutting down trigger...", "signal", sig)
 	case <-parent.Done():
@@ -228,7 +246,7 @@ func Server(args ServerArgs) (err error) {
 }
 
 // monitorChecks monitors nats kv changes and schedules cronjobs on change
-func monitorChecks(kvWatcher natsnats.KeyWatcher, cronScheduler gocron.Scheduler, natsConnection *natsnats.Conn) {
+func monitorChecks(kvWatcher natsnats.KeyWatcher, cronScheduler gocron.Scheduler, natsConnection *natsnats.Conn) error {
 	initialized := false
 	for entry := range kvWatcher.Updates() {
 		if entry == nil {
@@ -257,8 +275,7 @@ func monitorChecks(kvWatcher natsnats.KeyWatcher, cronScheduler gocron.Scheduler
 			}
 			slog.Info("Added check to cron", "name", checkName, "total", strconv.Itoa(len(cronScheduler.Jobs())))
 
-		case "KeyValuePurgeOp":
-		case "KeyValueDeleteOp":
+		case "KeyValuePurgeOp", "KeyValueDeleteOp":
 			if !initialized {
 				continue
 			}
@@ -269,4 +286,6 @@ func monitorChecks(kvWatcher natsnats.KeyWatcher, cronScheduler gocron.Scheduler
 			continue
 		}
 	}
+
+	return errors.New("KV check watcher closed unexpectedly")
 }

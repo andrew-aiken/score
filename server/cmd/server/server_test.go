@@ -138,6 +138,28 @@ func TestServer(t *testing.T) {
 		t.Fatalf("Failed to connect to key value: %v", err)
 	}
 
+	t.Run("RestoreScoringState", func(t *testing.T) {
+		_, err := kv.Put("scoring.enabled", []byte("true"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := kv.Delete("scoring.enabled"); err != nil {
+				t.Fatal(err)
+			}
+		}()
+
+		testWrapper(t, test{
+			natsAddress: address,
+			config: config.Config{
+				HttpPort:           1337,
+				AccountSigningSeed: "SAAFFOSIG6JRRWW3N3OX54TQBYCUAZAI4LAX2OXBCOO52PXM3CGLPSMFAM",
+				AccountPublicKey:   "ACTQ6KLZTMWN46EM6QVXBBGE45UTAKJIZUXYB3ULTSFLMMM2C63MPNWO",
+			},
+			errorMessage: "Restored scoring state",
+		})
+	})
+
 	t.Run("CheckAdd", func(t *testing.T) {
 		check := settings.Check{
 			Name:       "Noop",
