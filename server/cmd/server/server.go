@@ -133,9 +133,10 @@ func Server(args ServerArgs) (err error) {
 	}()
 
 	// Watch for check updates in background
+	natsConn := natsClient.NatsConn
 	watcherErrCh := make(chan error, 1)
 	go func() {
-		watcherErrCh <- monitorChecks(kvWatcher, cronScheduler, natsClient.NatsConn)
+		watcherErrCh <- monitorChecks(kvWatcher, cronScheduler, natsConn)
 	}()
 	slog.Info("Watching KV for check changes")
 
