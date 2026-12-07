@@ -208,3 +208,101 @@ func TestTeamSettings(t *testing.T) {
 		}
 	})
 }
+
+func TestScoringEnabled(t *testing.T) {
+	opts := natsserver.DefaultTestOptions
+	opts.JetStream = true
+	opts.Port = -1
+	opts.StoreDir = t.TempDir()
+
+	server := natsserver.RunServer(&opts)
+	defer server.Shutdown()
+
+	nc, err := natsnats.Connect(server.Addr().String())
+	if err != nil {
+		t.Fatalf("Failed to connect to NATS: %v", err)
+	}
+	defer nc.Close()
+
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatalf("Failed to connect to JetStream: %v", err)
+	}
+
+	kv, err := js.CreateKeyValue(&natsnats.KeyValueConfig{
+		Bucket:       "settings",
+		Description:  "Check & configuration storage",
+		History:      5,
+		TTL:          0,
+		MaxValueSize: -1,
+		MaxBytes:     -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("MissingKey", func(t *testing.T) {
+		enabled, err := nats.GetScoringEnabled(kv)
+		if err != nil {
+			t.Fatalf("Failed to get scoring state: %v", err)
+		}
+		if enabled {
+			t.Fatal("Expected missing key to mean disabled")
+		}
+	})
+
+	t.Run("PutEnabled", func(t *testing.T) {
+		if err := nats.PutScoringEnabled(kv, true); err != nil {
+			t.Fatalf("Failed to put scoring state: %v", err)
+		}
+
+		// Check the raw value so the stored format is pinned, not just the round trip
+		entry, err := kv.Get(nats.ScoringStateKey)
+		if err != nil {
+			t.Fatalf("Failed to read raw scoring state: %v", err)
+		}
+		if string(entry.Value()) != "true" {
+			t.Errorf("Stored %q, want %q", entry.Value(), "true")
+		}
+
+		enabled, err := nats.GetScoringEnabled(kv)
+		if err != nil {
+			t.Fatalf("Failed to get scoring state: %v", err)
+		}
+		if !enabled {
+			t.Error("Expected scoring state to be enabled")
+		}
+	})
+
+	t.Run("PutDisabled", func(t *testing.T) {
+		if err := nats.PutScoringEnabled(kv, false); err != nil {
+			t.Fatalf("Failed to put scoring state: %v", err)
+		}
+
+		entry, err := kv.Get(nats.ScoringStateKey)
+		if err != nil {
+			t.Fatalf("Failed to read raw scoring state: %v", err)
+		}
+		if string(entry.Value()) != "false" {
+			t.Errorf("Stored %q, want %q", entry.Value(), "false")
+		}
+
+		enabled, err := nats.GetScoringEnabled(kv)
+		if err != nil {
+			t.Fatalf("Failed to get scoring state: %v", err)
+		}
+		if enabled {
+			t.Error("Expected scoring state to be disabled")
+		}
+	})
+
+	t.Run("InvalidValue", func(t *testing.T) {
+		if _, err := kv.Put(nats.ScoringStateKey, []byte("maybe")); err != nil {
+			t.Fatalf("Failed to put invalid scoring state: %v", err)
+		}
+
+		if _, err := nats.GetScoringEnabled(kv); err == nil {
+			t.Fatal("Expected error for unparseable scoring state")
+		}
+	})
+}

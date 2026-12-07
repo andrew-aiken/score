@@ -250,3 +250,92 @@ func TestConsumeStopsOnContextCancellation(t *testing.T) {
 		t.Fatal("Consume did not stop after context cancellation")
 	}
 }
+
+func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("Timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestConsumeKeepsRunningWhenInsertFails(t *testing.T) {
+	js := setupTestStream(t)
+
+	publishResult(t, js, "results.1.noop.0", score.PublishedResults{
+		Results: checks.Results{Message: "never stored", Passed: true, Timestamp: time.Now()},
+		Points:  5,
+	})
+
+	// A closed database fails every insert
+	db, err := sink.Open(filepath.Join(t.TempDir(), "results.db"))
+	if err != nil {
+		t.Fatalf("Failed to open results database: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Failed to close results database: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sink.Consume(ctx, js, db)
+	}()
+
+	waitFor(t, 5*time.Second, "the failed message to be nak'd", func() bool {
+		info, err := js.ConsumerInfo("results", "results-watcher")
+		return err == nil && info.Delivered.Consumer >= 1 && info.NumAckPending == 1
+	})
+
+	select {
+	case err := <-done:
+		t.Fatalf("Consume exited after a database error instead of continuing: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	info, err := js.ConsumerInfo("results", "results-watcher")
+	if err != nil {
+		t.Fatalf("Failed to read consumer info: %v", err)
+	}
+	if info.AckFloor.Stream != 0 {
+		t.Errorf("Expected the unstored message to stay unacked for redelivery, ack floor is %d", info.AckFloor.Stream)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Consume returned an error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Consume did not stop after context cancellation")
+	}
+}
+
+func TestConsumeRemovesRedeliveryLimit(t *testing.T) {
+	js := setupTestStream(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sink.Consume(ctx, js, openTestDB(t))
+	}()
+
+	waitFor(t, 5*time.Second, "MaxDeliver to be -1", func() bool {
+		info, err := js.ConsumerInfo("results", "results-watcher")
+		return err == nil && info.Config.MaxDeliver == -1
+	})
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Consume returned an error: %v", err)
+	}
+}

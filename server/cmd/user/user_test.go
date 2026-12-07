@@ -61,6 +61,14 @@ func TestAddUser(t *testing.T) {
 		}
 	})
 
+	t.Run("Invalid team", func(t *testing.T) {
+		err := user.Add("dne", NO_NATS_AUTH_FILE, "admin", "*", "testPassword", false)
+
+		if err == nil || err.Error() != `invalid team "*": must be "admin", "observer", or a team number (0-65535)` {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("Missing password", func(t *testing.T) {
 		err := user.Add("dne", NO_NATS_AUTH_FILE, "admin", "admin", "", false)
 

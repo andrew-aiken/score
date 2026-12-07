@@ -108,9 +108,9 @@ func allowedArgumentOverrides(allowedItems []string, attributes map[string]strin
 	return override
 }
 
-// There is probably a better way to do this but for now just strip the {{ }} from the string
+// cleanTemplateString escapes template delimiters so the value can't add or alter template actions in the check definition
 func cleanTemplateString(definition string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(definition, "{{", ""), "}}", "")
+	return strings.NewReplacer("{", "{{`{`}}", "}", "{{`}`}}").Replace(definition)
 }
 
 // applyOverrides uses reflection to set field values on the definition struct

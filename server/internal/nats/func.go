@@ -3,6 +3,7 @@ package nats
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/andrew-aiken/score/internal/settings"
@@ -91,6 +92,37 @@ func PutTeamSettings(natsKV nats.KeyValue, teamNumber string, settingsObj map[st
 	_, err = natsKV.Put(key, data)
 	if err != nil {
 		return fmt.Errorf("failed to put '%s' key: %w", key, err)
+	}
+
+	return nil
+}
+
+// ScoringStateKey is the settings KV key that persists whether the scoring cron is running
+const ScoringStateKey = "scoring.enabled"
+
+// GetScoringEnabled reports whether scoring was last left running; defaults to disabled
+func GetScoringEnabled(natsKV nats.KeyValue) (bool, error) {
+	entry, err := natsKV.Get(ScoringStateKey)
+	if err != nil {
+		if err == nats.ErrKeyNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to get '%s' key: %w", ScoringStateKey, err)
+	}
+
+	enabled, err := strconv.ParseBool(string(entry.Value()))
+	if err != nil {
+		return false, fmt.Errorf("failed to parse '%s' key: %w", ScoringStateKey, err)
+	}
+
+	return enabled, nil
+}
+
+// PutScoringEnabled persists whether the scoring cron is running
+func PutScoringEnabled(natsKV nats.KeyValue, enabled bool) error {
+	_, err := natsKV.Put(ScoringStateKey, []byte(strconv.FormatBool(enabled)))
+	if err != nil {
+		return fmt.Errorf("failed to put '%s' key: %w", ScoringStateKey, err)
 	}
 
 	return nil

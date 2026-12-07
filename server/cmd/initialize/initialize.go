@@ -91,7 +91,7 @@ func Initialize(natsAddress string, natsCreds string) error {
 		DeliverPolicy: nats.DeliverAllPolicy,
 		AckPolicy:     nats.AckExplicitPolicy,
 		AckWait:       30 * time.Second,
-		MaxDeliver:    5,
+		MaxDeliver:    -1,
 		MaxAckPending: 500,
 	})
 	if err != nil {

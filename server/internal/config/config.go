@@ -31,10 +31,11 @@ func Load(path string) (conf Config, error error) {
 		}
 	}()
 
+	conf = defaultConfig
 	decoder := json.NewDecoder(file)
-	if err := decoder.Decode(&defaultConfig); err != nil {
+	if err := decoder.Decode(&conf); err != nil {
 		return Config{}, err
 	}
 
-	return defaultConfig, nil
+	return conf, nil
 }

@@ -3,6 +3,7 @@ package score
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"sync"
@@ -391,22 +392,52 @@ func nextResult(t *testing.T, sub *nats.Subscription, timeout time.Duration) str
 	return msg.Subject
 }
 
-func TestCleanTemplateString(t *testing.T) {
-	tests := []struct {
-		input string
-		want  string
-	}{
-		{"{{.TeamNumber}}", ".TeamNumber"},
-		{"{{.TeamNumberHex}}.example.com", ".TeamNumberHex.example.com"},
-		{"plain", "plain"},
-		{"no braces", "no braces"},
-		{"{{nested{{double}}", "nesteddouble"},
+// renderOverride runs an override value through the checks library templating, the same path a check definition takes at runtime
+func renderOverride(t *testing.T, value string) string {
+	t.Helper()
+
+	type definition struct {
+		Host string `json:"host"`
 	}
-	for _, tt := range tests {
-		got := cleanTemplateString(tt.input)
-		if got != tt.want {
-			t.Errorf("cleanTemplateString(%q) = %q, want %q", tt.input, got, tt.want)
-		}
+
+	rendered, err := checks.TemplateDefinition(definition{Host: value}, checks.StaticConf{TeamNumber: 7, TeamNumberHex: "07"})
+	if err != nil {
+		t.Fatalf("TemplateDefinition(%q) failed: %v", value, err)
+	}
+
+	var got definition
+	if err := json.Unmarshal(rendered, &got); err != nil {
+		t.Fatalf("templated definition for %q is not valid JSON: %v (%s)", value, err, rendered)
+	}
+
+	return got.Host
+}
+
+// Team supplied values must survive templating byte-for-byte and never be evaluated as template actions
+func TestCleanTemplateString(t *testing.T) {
+	tests := []string{
+		"plain",
+		"{{.TeamNumber}}",
+		"{{.TeamNumberHex}}.example.com",
+		"{{nested{{double}}",
+		"{}}{",
+		"{}}{.TeamNumber}{}}",
+		"{{{{.TeamNumber}}}}",
+		"{",
+		"}",
+		"}}",
+		"{{",
+		"{{/* comment */}}",
+		`{{"{"}}`,
+		"{{`{`}}",
+		`{{template "x"}}`,
+	}
+	for _, input := range tests {
+		t.Run(input, func(t *testing.T) {
+			if got := renderOverride(t, cleanTemplateString(input)); got != input {
+				t.Errorf("cleanTemplateString(%q) rendered as %q, want the literal input", input, got)
+			}
+		})
 	}
 }
 
@@ -424,8 +455,8 @@ func TestAllowedArgumentOverrides(t *testing.T) {
 		if _, ok := result["secret"]; ok {
 			t.Error("secret should not be in result")
 		}
-		if result["host"] != ".TeamNumberHex.example.com" {
-			t.Errorf("host = %q, want cleaned template", result["host"])
+		if got := renderOverride(t, result["host"]); got != attrs["host"] {
+			t.Errorf("host rendered as %q, want the literal %q", got, attrs["host"])
 		}
 		if result["port"] != "8080" {
 			t.Errorf("port = %q, want 8080", result["port"])
