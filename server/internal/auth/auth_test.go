@@ -84,15 +84,13 @@ func TestGenerateCredentials_Observer(t *testing.T) {
 		"$JS.API.STREAM.NAMES",
 		"$JS.API.STREAM.INFO.results",
 		"$JS.API.CONSUMER.CREATE.results.*.results.>",
-		"$JS.API.CONSUMER.MSG.NEXT.results.*",
-		"$JS.API.CONSUMER.DELETE.results.*",
 	} {
 		if !slices.Contains(claims.PubAllow, want) {
 			t.Errorf("expected observer PubAllow to contain %q, got %v", want, claims.PubAllow)
 		}
 	}
-	if len(claims.PubAllow) != 7 {
-		t.Errorf("expected observer PubAllow to have exactly 7 entries (no extra publish rights), got %v", claims.PubAllow)
+	if len(claims.PubAllow) != 5 {
+		t.Errorf("expected observer PubAllow to have exactly 5 entries (no extra publish rights), got %v", claims.PubAllow)
 	}
 
 	assertSinkConsumerDenied(t, claims)
@@ -143,13 +141,12 @@ func TestGenerateCredentials_InvalidTeam(t *testing.T) {
 	}
 }
 
-// assertSinkConsumerDenied checks non-admin claims can't reach the server's sink consumer and hold no ack rights
+// assertSinkConsumerDenied checks non-admin claims can't reach the server's sink consumer, hold no ack rights,
+// and can't pull from or delete any consumer (only push consumers to their own inbox are used)
 func assertSinkConsumerDenied(t *testing.T, claims *UserClaims) {
 	t.Helper()
 
 	for _, want := range []string{
-		"$JS.API.CONSUMER.MSG.NEXT.results.results-watcher",
-		"$JS.API.CONSUMER.DELETE.results.results-watcher",
 		"$JS.API.CONSUMER.CREATE.results.results-watcher",
 		"$JS.API.CONSUMER.CREATE.results.results-watcher.>",
 	} {
@@ -161,6 +158,9 @@ func assertSinkConsumerDenied(t *testing.T, claims *UserClaims) {
 	for _, perm := range claims.PubAllow {
 		if strings.HasPrefix(perm, "$JS.ACK") {
 			t.Errorf("expected PubAllow to have no $JS.ACK subjects, got %q", perm)
+		}
+		if strings.HasPrefix(perm, "$JS.API.CONSUMER.MSG.NEXT.") || strings.HasPrefix(perm, "$JS.API.CONSUMER.DELETE.") {
+			t.Errorf("expected PubAllow to have no consumer pull or delete subjects, got %q", perm)
 		}
 	}
 }
