@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,6 +88,8 @@ func TestServerWithResultsDB(t *testing.T) {
 
 	dbPath := filepath.Join(testDir, "results.db")
 
+	logs := captureLogs(t)
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	args := server.ServerArgs{
@@ -124,6 +127,15 @@ func TestServerWithResultsDB(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("server.Server did not shut down after context cancellation")
+	}
+
+	// Every shutdown step ran, and the watcher was stopped only once
+	got := logs.String()
+	if !strings.Contains(got, "Server stopped") {
+		t.Errorf("Expected full shutdown, logs:\n%s", got)
+	}
+	if strings.Contains(got, "Error stopping NATS key watcher") {
+		t.Errorf("KV watcher stopped more than once, logs:\n%s", got)
 	}
 }
 
