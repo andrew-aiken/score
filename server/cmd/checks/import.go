@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/andrew-aiken/score/internal/logging"
@@ -74,7 +75,37 @@ func readDirectory(directoryPath string) ([]string, error) {
 	return validFiles, nil
 }
 
+// checkNamePattern restricts check names to a single NATS subject token
+var checkNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// validCheckName reports whether name can be used as a check name
+func validCheckName(name string) bool {
+	return checkNamePattern.MatchString(name)
+}
+
+// validateCheckNames ensures every check file maps to a valid check name
+func validateCheckNames(checkFiles []string) error {
+	var invalid []string
+
+	for _, file := range checkFiles {
+		if !validCheckName(strings.TrimSuffix(file, ".json")) {
+			invalid = append(invalid, file)
+		}
+	}
+
+	if len(invalid) > 0 {
+		return fmt.Errorf("invalid check names (allowed characters: A-Z a-z 0-9 _ -), nothing imported: %s", strings.Join(invalid, ", "))
+	}
+
+	return nil
+}
+
 func loadKV(directory string, checkFiles []string, natsClient *nats.NatsConnection) error {
+	// Validate all names before writing anything to avoid a partial import
+	if err := validateCheckNames(checkFiles); err != nil {
+		return err
+	}
+
 	for _, file := range checkFiles {
 		checkName := fmt.Sprintf("check.%s", strings.TrimSuffix(file, ".json"))
 

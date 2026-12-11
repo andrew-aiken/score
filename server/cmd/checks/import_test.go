@@ -43,7 +43,7 @@ func TestImport(t *testing.T) {
 		t.Fatalf("Failed to connect to JetStream: %v", err)
 	}
 
-	_, err = js.CreateKeyValue(&nats.KeyValueConfig{
+	kv, err := js.CreateKeyValue(&nats.KeyValueConfig{
 		Bucket:       "settings",
 		Description:  "Check & configuration storage",
 		History:      5,
@@ -133,6 +133,62 @@ func TestImport(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), fmt.Sprintf("read %s: is a directory", checkDirFile)) {
 			t.Fatalf("Got wrong error message: '%v'", err.Error())
+		}
+	})
+
+	t.Run("ValidDir", func(t *testing.T) {
+		checkDir := t.TempDir()
+		checkData := `{"type": "noop", "scoreWeight": 1}`
+
+		for _, name := range []string{"dns.json", "web_http.json", "ssh-1.json"} {
+			if err := os.WriteFile(filepath.Join(checkDir, name), []byte(checkData), 0666); err != nil {
+				t.Fatalf("Error creating file: %s", err.Error())
+			}
+		}
+
+		if err := checks.Import(natsServerAddress, "", checkDir); err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+
+		for _, key := range []string{"check.dns", "check.web_http", "check.ssh-1"} {
+			entry, err := kv.Get(key)
+			if err != nil {
+				t.Fatalf("Expected key %s to exist: %v", key, err)
+			}
+			if string(entry.Value()) != `{"type":"noop","scoreWeight":1}` {
+				t.Fatalf("Got wrong value for %s: '%s'", key, entry.Value())
+			}
+		}
+	})
+
+	t.Run("InvalidName", func(t *testing.T) {
+		checkDir := t.TempDir()
+		checkData := `{"type": "noop", "scoreWeight": 1}`
+
+		for _, name := range []string{"valid_one.json", "bad.name.json", "with space.json"} {
+			if err := os.WriteFile(filepath.Join(checkDir, name), []byte(checkData), 0666); err != nil {
+				t.Fatalf("Error creating file: %s", err.Error())
+			}
+		}
+
+		err := checks.Import(natsServerAddress, "", checkDir)
+		if err == nil {
+			t.Fatal("Expected error")
+		}
+		for _, name := range []string{"bad.name.json", "with space.json"} {
+			if !strings.Contains(err.Error(), name) {
+				t.Fatalf("Expected error to name %q, got: '%v'", name, err.Error())
+			}
+		}
+		if strings.Contains(err.Error(), "valid_one.json") {
+			t.Fatalf("Error should not name the valid file: '%v'", err.Error())
+		}
+
+		// Nothing should have been written, including the valid check
+		for _, key := range []string{"check.valid_one", "check.bad.name"} {
+			if _, err := kv.Get(key); err != nats.ErrKeyNotFound {
+				t.Fatalf("Expected %s to not be written, got: %v", key, err)
+			}
 		}
 	})
 }
