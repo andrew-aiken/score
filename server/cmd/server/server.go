@@ -125,9 +125,17 @@ func Server(args ServerArgs) (err error) {
 		slog.Error("Failed to start KV watcher")
 		return err
 	}
+	// Stop the watcher only once; a second Unsubscribe errors
+	watcherStopped := false
+	stopWatcher := func() error {
+		if watcherStopped {
+			return nil
+		}
+		watcherStopped = true
+		return kvWatcher.Stop()
+	}
 	defer func() {
-		err := kvWatcher.Stop()
-		if err != nil {
+		if err := stopWatcher(); err != nil {
 			slog.Error("Error stopping NATS key watcher", "error", err.Error())
 		}
 	}()
@@ -214,20 +222,20 @@ func Server(args ServerArgs) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Stop KV watcher if running
-	if kvWatcher != nil {
-		slog.Debug("Stopping KV watcher")
-		err = kvWatcher.Stop()
-		if err != nil {
-			slog.Error("Error stopping NATS KV watcher")
-			return err
-		}
+	// Run every shutdown step; a failure is logged and returned at the end
+	var shutdownErrs []error
+
+	// Stop KV watcher
+	slog.Debug("Stopping KV watcher")
+	if err := stopWatcher(); err != nil {
+		slog.Error("Error stopping NATS key watcher", "error", err.Error())
+		shutdownErrs = append(shutdownErrs, err)
 	}
 
 	// Shutdown HTTP server
 	if err := server.Shutdown(ctx); err != nil {
-		slog.Error("Shutting down http server")
-		return err
+		slog.Error("Error shutting down http server", "error", err.Error())
+		shutdownErrs = append(shutdownErrs, err)
 	}
 
 	// Stop the results consumer, if running, and wait for it to drain
@@ -243,7 +251,7 @@ func Server(args ServerArgs) (err error) {
 
 	slog.Info("Server stopped")
 
-	return nil
+	return errors.Join(shutdownErrs...)
 }
 
 // monitorChecks monitors nats kv changes and schedules cronjobs on change

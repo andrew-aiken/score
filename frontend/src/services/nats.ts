@@ -1,9 +1,22 @@
 import { create } from "zustand";
-import { connect, StringCodec, jwtAuthenticator, DeliverPolicy } from "nats.ws";
+import {
+  connect,
+  StringCodec,
+  jwtAuthenticator,
+  AckPolicy,
+  DeliverPolicy,
+  JsHeaders,
+  createInbox,
+  isHeartbeatMsg,
+  nanos,
+  nuid,
+} from "nats.ws";
 import type {
   NatsConnection,
   JetStreamClient,
-  ConsumerMessages,
+  JetStreamManager,
+  Msg,
+  Subscription,
 } from "nats.ws";
 import type { ConnectionStatus, NatsMessage } from "../types";
 import {
@@ -36,6 +49,149 @@ function resolveNatsUrl(): Promise<string> {
 
 const sc = StringCodec();
 
+// How often the server sends idle heartbeats on the results feed; three missed heartbeats restart the feed
+const HEARTBEAT_MS = 5_000;
+// How long the server keeps a feed's consumer after its subscriber goes away
+const INACTIVE_THRESHOLD_MS = 30_000;
+
+interface DeliveryInfo {
+  streamSeq: number;
+  deliverySeq: number;
+  timestampNanos: number;
+}
+
+// parseAckSubject reads the JetStream metadata from a pushed message's reply subject:
+// $JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<dseq>.<ts>.<pending> or the 12-token form with domain and account hash
+function parseAckSubject(reply: string | undefined): DeliveryInfo | null {
+  const tokens = reply?.split(".") ?? [];
+  if (tokens[0] !== "$JS" || tokens[1] !== "ACK") {
+    return null;
+  }
+
+  const offset = tokens.length === 9 ? 5 : tokens.length >= 12 ? 7 : -1;
+  if (offset === -1) {
+    return null;
+  }
+
+  return {
+    streamSeq: Number(tokens[offset]),
+    deliverySeq: Number(tokens[offset + 1]),
+    timestampNanos: Number(tokens[offset + 2]),
+  };
+}
+
+interface ResultsFeed {
+  stop: () => void;
+}
+
+// startResultsFeed pushes the stream's messages for subject to this connection's own inbox.
+// Users hold no pull or delete rights, so the consumer is push-based and removed by the server once unsubscribed.
+// Like an ordered consumer, it is recreated from the last seen stream sequence on a gap or missed heartbeats.
+async function startResultsFeed(
+  nc: NatsConnection,
+  inboxPrefix: string,
+  jsm: JetStreamManager,
+  stream: string,
+  subject: string,
+  deliverPolicy: DeliverPolicy | undefined,
+  onMessage: (msg: Msg, info: DeliveryInfo) => void,
+): Promise<ResultsFeed> {
+  let stopped = false;
+  let sub: Subscription | null = null;
+  let lastStreamSeq = 0;
+  let lastDeliverySeq = 0;
+  let lastActivity = Date.now();
+
+  const consume = async (current: Subscription) => {
+    for await (const msg of current) {
+      lastActivity = Date.now();
+
+      if (isHeartbeatMsg(msg)) {
+        // The server reports the last delivery it sent; a mismatch means messages were lost
+        const lastSent = Number(msg.headers?.get(JsHeaders.LastConsumerSeqHdr) || 0);
+        if (lastSent !== lastDeliverySeq) {
+          restart();
+        }
+        continue;
+      }
+
+      const info = parseAckSubject(msg.reply);
+      if (!info) {
+        continue;
+      }
+      if (info.deliverySeq !== lastDeliverySeq + 1) {
+        restart();
+        break;
+      }
+
+      lastDeliverySeq = info.deliverySeq;
+      lastStreamSeq = info.streamSeq;
+      onMessage(msg, info);
+    }
+  };
+
+  const start = async () => {
+    sub?.unsubscribe();
+    lastDeliverySeq = 0;
+    lastActivity = Date.now();
+
+    // Subscribe before creating the consumer so no deliveries are missed
+    const deliver = createInbox(inboxPrefix);
+    const current = nc.subscribe(deliver);
+    sub = current;
+    void consume(current);
+
+    // A single string filter with a name keeps the request on
+    // $JS.API.CONSUMER.CREATE.<stream>.<name>.<filter>, which matches the team JWT
+    // pub allow ($JS.API.CONSUMER.CREATE.results.*.results.<team>.>)
+    await jsm.consumers.add(stream, {
+      name: nuid.next(),
+      filter_subject: subject,
+      deliver_subject: deliver,
+      ack_policy: AckPolicy.None,
+      idle_heartbeat: nanos(HEARTBEAT_MS),
+      inactive_threshold: nanos(INACTIVE_THRESHOLD_MS),
+      mem_storage: true,
+      num_replicas: 1,
+      ...(lastStreamSeq > 0
+        ? { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: lastStreamSeq + 1 }
+        : deliverPolicy !== undefined
+          ? { deliver_policy: deliverPolicy }
+          : {}),
+    });
+  };
+
+  const restart = () => {
+    if (stopped) return;
+    console.log(`[JetStream] Restarting ${subject} feed after stream seq ${lastStreamSeq}`);
+    start().catch((err) => {
+      console.error("[JetStream] Failed to restart results feed:", err);
+    });
+  };
+
+  const watchdog = setInterval(() => {
+    if (Date.now() - lastActivity > 3 * HEARTBEAT_MS) {
+      restart();
+    }
+  }, HEARTBEAT_MS);
+
+  const stop = () => {
+    stopped = true;
+    clearInterval(watchdog);
+    sub?.unsubscribe();
+    sub = null;
+  };
+
+  try {
+    await start();
+  } catch (err) {
+    stop();
+    throw err;
+  }
+
+  return { stop };
+}
+
 interface NatsState {
   status: ConnectionStatus;
   messages: NatsMessage[];
@@ -56,9 +212,11 @@ interface NatsState {
 // Store connection references outside of Zustand state (non-serializable)
 let connection: NatsConnection | null = null;
 let jetstream: JetStreamClient | null = null;
-let consumerMessages: ConsumerMessages | null = null;
+let resultsFeed: ResultsFeed | null = null;
 // JWT the live connection was authenticated with, so we can detect a user switch
 let connectedJwt: string | null = null;
+// Inbox prefix of the live connection; the user JWT only allows subscribing under _INBOX.<team>.>
+let connectionInboxPrefix = "";
 
 export const useNatsStore = create<NatsState>((set, get) => ({
   status: "disconnected",
@@ -111,12 +269,14 @@ export const useNatsStore = create<NatsState>((set, get) => ({
     try {
       const encoder = new TextEncoder();
       const natsUrl = await resolveNatsUrl();
+      const inboxPrefix = "_INBOX." + teamId + "." + crypto.randomUUID();
       connection = await connect({
         authenticator: jwtAuthenticator(creds.jwt, encoder.encode(creds.seed)),
-        inboxPrefix: "_INBOX." + teamId + "." + crypto.randomUUID(),
+        inboxPrefix,
         servers: natsUrl,
       });
       connectedJwt = creds.jwt;
+      connectionInboxPrefix = inboxPrefix;
 
       set({ status: "connected" });
       console.log("Connected to NATS");
@@ -180,9 +340,9 @@ export const useNatsStore = create<NatsState>((set, get) => ({
     if (!connection) return;
 
     // Stop consuming messages from JetStream
-    if (consumerMessages) {
-      consumerMessages.stop();
-      consumerMessages = null;
+    if (resultsFeed) {
+      resultsFeed.stop();
+      resultsFeed = null;
       set({ subscribedSubject: null });
     }
 
@@ -201,9 +361,10 @@ export const useNatsStore = create<NatsState>((set, get) => ({
       throw new Error("Not connected to NATS");
     }
 
-    if (consumerMessages) {
+    if (resultsFeed) {
       console.log("Already subscribed, stopping first...");
-      consumerMessages.stop();
+      resultsFeed.stop();
+      resultsFeed = null;
     }
 
     try {
@@ -222,46 +383,32 @@ export const useNatsStore = create<NatsState>((set, get) => ({
       const jsm = await connection.jetstreamManager();
       const streamName = await jsm.streams.find(subject);
 
-      // Ordered consumer: use a string filter (filter_subject) so the client uses the
-      // new CONSUMER.CREATE API ($JS.API.CONSUMER.CREATE.<stream>.<name>.<filter>), which
-      // matches team JWT pub allow ($JS.API.CONSUMER.CREATE.results.*.results.<team>.>).
-      // An array here becomes filter_subjects and disables that API, publishing only to
-      // $JS.API.CONSUMER.CREATE.<stream> and causing a permissions violation.
-      const consumer = await jetstream.consumers.get(streamName, {
-        filterSubjects: subject,
-        ...(deliverPolicy !== undefined
-          ? { deliver_policy: deliverPolicy }
-          : {}),
-      });
-
-      // Start consuming messages
-      consumerMessages = await consumer.consume();
-      set({ subscribedSubject: subject });
-
-      console.log(`Subscribed to ${subject} - consuming...`);
-
-      // Process messages from the consumer (replay depends on deliver_policy)
-      const messages = consumerMessages;
-      (async () => {
-        for await (const msg of messages) {
+      // Replay depends on deliver_policy
+      resultsFeed = await startResultsFeed(
+        connection,
+        connectionInboxPrefix,
+        jsm,
+        streamName,
+        subject,
+        deliverPolicy,
+        (msg, info) => {
           try {
             const payload = sc.decode(msg.data);
-            // Get message timestamp from JetStream metadata if available
-            const timestamp = msg.info.timestampNanos
-              ? new Date(Number(msg.info.timestampNanos) / 1_000_000)
+            const timestamp = info.timestampNanos
+              ? new Date(info.timestampNanos / 1_000_000)
               : new Date();
 
             console.log(
-              `[JetStream] ${msg.subject} (seq: ${msg.seq}):`,
+              `[JetStream] ${msg.subject} (seq: ${info.streamSeq}):`,
               payload,
             );
 
             const natsMessage: NatsMessage = {
-              id: `${msg.seq || crypto.randomUUID()}`,
+              id: `${info.streamSeq || crypto.randomUUID()}`,
               subject: msg.subject,
               payload,
               timestamp,
-              sequence: msg.seq,
+              sequence: info.streamSeq,
             };
 
             // Add messages - deduplicate by ID to prevent duplicates
@@ -277,8 +424,11 @@ export const useNatsStore = create<NatsState>((set, get) => ({
           } catch (err) {
             console.error("[JetStream] Error processing message:", err);
           }
-        }
-      })();
+        },
+      );
+      set({ subscribedSubject: subject });
+
+      console.log(`Subscribed to ${subject} - consuming...`);
     } catch (err) {
       console.error("Failed to subscribe to JetStream:", err);
       set({

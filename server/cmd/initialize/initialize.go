@@ -40,7 +40,7 @@ func Initialize(natsAddress string, natsCreds string) error {
 	_, err = js.CreateKeyValue(&nats.KeyValueConfig{
 		Bucket:       "settings",
 		Description:  "Check & configuration storage",
-		History:      5,
+		History:      64,
 		TTL:          0,
 		MaxValueSize: -1,
 		MaxBytes:     -1,

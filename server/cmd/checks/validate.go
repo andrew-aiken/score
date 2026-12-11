@@ -42,6 +42,10 @@ func Validate(natsAddress string, natsCreds string, checkName string) error {
 		return fmt.Errorf("check name required")
 	}
 
+	if !validCheckName(checkName) {
+		return fmt.Errorf("invalid check name %q (allowed characters: A-Z a-z 0-9 _ -)", checkName)
+	}
+
 	// Connect to NATS settings KV
 	natsClient := nats.NatsConnection{
 		NatsUrl:       natsAddress,

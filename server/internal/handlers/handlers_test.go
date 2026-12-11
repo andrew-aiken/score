@@ -291,6 +291,52 @@ func TestTeamSettings(t *testing.T) {
 	}
 }
 
+func TestTeamSettingsPutRestrictions(t *testing.T) {
+	natsHandler, nc, s := setupNatsHandler(t)
+	defer s.Shutdown()
+	defer nc.Close()
+
+	check := `{"type":"dns","frequency":30,"scoreWeight":1,"definition":{"server":"8.8.8.8","domain":"example.com","expectedResult":"1.1.1.1","recordType":"A"},"mutableFields":["expectedResult"]}`
+	if _, err := natsHandler.NatsKVClient.Put("check.dns", []byte(check)); err != nil {
+		t.Fatalf("Failed to seed check: %v", err)
+	}
+
+	claimFor := func(team string) *auth.UserClaims {
+		return &auth.UserClaims{UserID: "foo", TeamID: team, ExpiresAt: time.Now().Add(10 * time.Minute)}
+	}
+
+	put := func(claim *auth.UserClaims, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), middleware.ClaimsContextKey, claim))
+		rr := httptest.NewRecorder()
+		natsHandler.TeamSettings(rr, req)
+		return rr
+	}
+
+	t.Run("BodyTooLarge", func(t *testing.T) {
+		body := `{"dns":{"expectedResult":"` + strings.Repeat("a", 64<<10) + `"}}`
+		rr := put(claimFor("1"), body)
+		if rr.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("expected %d, got %d: %s", http.StatusRequestEntityTooLarge, rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("OnlyMutableFieldsStored", func(t *testing.T) {
+		rr := put(claimFor("1"), `{"dns":{"expectedResult":"10.0.0.1","server":"evil.example"},"missing":{"field":"value"}}`)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected %d, got %d: %s", http.StatusOK, rr.Code, rr.Body.String())
+		}
+
+		entry, err := natsHandler.NatsKVClient.Get("1.settings")
+		if err != nil {
+			t.Fatalf("Failed to read stored settings: %v", err)
+		}
+		if got, want := string(entry.Value()), `{"dns":{"expectedResult":"10.0.0.1"}}`; got != want {
+			t.Errorf("stored settings = %s, want %s", got, want)
+		}
+	})
+}
+
 func setupNatsHandler(t *testing.T) (handlers.Handler, *nats.Conn, *natsserverserver.Server) {
 	opts := natsserver.DefaultTestOptions
 	opts.JetStream = true

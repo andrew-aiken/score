@@ -2,9 +2,11 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 
 	"github.com/andrew-aiken/score/internal/auth"
@@ -103,11 +105,27 @@ func (h *Handler) TeamSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		// Parse request body
 		var settings map[string]map[string]string
+		r.Body = http.MaxBytesReader(w, r.Body, 65536) // Max body size
 		if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				encodeJson(w, map[string]string{"error": "Request body too large"})
+				return
+			}
 			w.WriteHeader(http.StatusBadRequest)
 			encodeJson(w, map[string]string{"error": "Invalid request body"})
 			return
 		}
+
+		mutableFields, err := nats.GetMutableFields(h.NatsKVClient)
+		if err != nil {
+			slog.Warn("Failed to get mutable fields", "error", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			encodeJson(w, map[string]string{"error": "Failed to save settings"})
+			return
+		}
+		settings = filterMutableSettings(settings, mutableFields)
 
 		// Write to NATS KV
 		if err := nats.PutTeamSettings(h.NatsKVClient, teamNumber, settings); err != nil {
@@ -127,6 +145,24 @@ func (h *Handler) TeamSettings(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		encodeJson(w, map[string]string{"error": "Method not allowed"})
 	}
+}
+
+// filterMutableSettings keeps only the check fields that are currently mutable, so stored team settings stay bounded.
+// Fields that stopped being mutable are dropped rather than rejected so an older saved form can still be resubmitted
+func filterMutableSettings(settings map[string]map[string]string, mutableFields map[string][]string) map[string]map[string]string {
+	filtered := make(map[string]map[string]string)
+	for checkName, fields := range settings {
+		for field, value := range fields {
+			if !slices.Contains(mutableFields[checkName], field) {
+				continue
+			}
+			if filtered[checkName] == nil {
+				filtered[checkName] = make(map[string]string)
+			}
+			filtered[checkName][field] = value
+		}
+	}
+	return filtered
 }
 
 // Checks returns a sorted list of all check names from the NATS KV settings bucket

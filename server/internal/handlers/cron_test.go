@@ -4,7 +4,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/andrew-aiken/score/internal/handlers"
 	"github.com/andrew-aiken/score/internal/nats"
@@ -76,6 +78,88 @@ func TestStopScoringCron(t *testing.T) {
 	}
 
 	runCronTests(t, tests, func(h handlers.Handler) http.HandlerFunc { return h.StopScoringCron })
+
+	enabled, err := nats.GetScoringEnabled(cronHandler.NatsKVClient)
+	if err != nil {
+		t.Fatalf("Failed to read scoring state: %v", err)
+	}
+	if enabled {
+		t.Error("Scoring state was not persisted as disabled")
+	}
+}
+
+func TestStopScoringCron_PersistFailureResumesScoring(t *testing.T) {
+	s, err := gocron.NewScheduler()
+	if err != nil {
+		t.Fatal(err.Error())
+	}
+	t.Cleanup(func() {
+		if err := s.Shutdown(); err != nil {
+			t.Errorf("Failed to stop cron scheduler: %s", err.Error())
+		}
+	})
+
+	var runs atomic.Int64
+	if _, err := s.NewJob(gocron.DurationJob(10*time.Millisecond), gocron.NewTask(func() { runs.Add(1) })); err != nil {
+		t.Fatal(err.Error())
+	}
+	s.Start()
+
+	closedHandler, closedNc, closedServer := setupNatsHandler(t)
+	t.Cleanup(closedServer.Shutdown)
+	closedNc.Close()
+	closedHandler.CronScheduler = s
+
+	rr := httptest.NewRecorder()
+	closedHandler.StopScoringCron(rr, httptest.NewRequest(http.MethodPut, "/", nil))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected %d when the state can't be persisted, got %d", http.StatusInternalServerError, rr.Code)
+	}
+
+	// The persisted state is still enabled, so the scheduler must be running again
+	before := runs.Load()
+	time.Sleep(100 * time.Millisecond)
+	if runs.Load() == before {
+		t.Error("expected scoring to resume after failing to persist the disabled state")
+	}
+}
+
+func TestStopScoringCron_InFlightTriggerTimeout(t *testing.T) {
+	s, err := gocron.NewScheduler(gocron.WithStopTimeout(50 * time.Millisecond))
+	if err != nil {
+		t.Fatal(err.Error())
+	}
+
+	// A trigger that outlives the stop timeout makes StopJobs return ErrStopExecutorTimedOut
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	if _, err := s.NewJob(gocron.DurationJob(time.Hour), gocron.NewTask(func() {
+		started <- struct{}{}
+		<-release
+	}), gocron.WithStartAt(gocron.WithStartImmediately())); err != nil {
+		t.Fatal(err.Error())
+	}
+	t.Cleanup(func() {
+		close(release)
+		_ = s.Shutdown()
+	})
+	s.Start()
+	<-started
+
+	cronHandler, nc, server := setupNatsHandler(t)
+	t.Cleanup(server.Shutdown)
+	t.Cleanup(nc.Close)
+	cronHandler.CronScheduler = s
+
+	if err := nats.PutScoringEnabled(cronHandler.NatsKVClient, true); err != nil {
+		t.Fatalf("Failed to seed scoring state: %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	cronHandler.StopScoringCron(rr, httptest.NewRequest(http.MethodPut, "/", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected %d since scheduling stopped, got %d: %s", http.StatusOK, rr.Code, rr.Body.String())
+	}
 
 	enabled, err := nats.GetScoringEnabled(cronHandler.NatsKVClient)
 	if err != nil {

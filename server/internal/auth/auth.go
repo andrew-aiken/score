@@ -142,13 +142,11 @@ func (s *NATSAuthService) applyPermissions(userClaim *jwt.UserClaims, team strin
 	userClaim.Pub.Allow.Add("$JS.API.INFO")
 	userClaim.Pub.Allow.Add("$JS.API.STREAM.NAMES")
 	userClaim.Pub.Allow.Add("$JS.API.STREAM.INFO.results")
+	// Users read results through push consumers delivered to their own inbox, so no MSG.NEXT or DELETE
+	// is granted: neither can be scoped by filter and would expose every other consumer on the stream
 	userClaim.Pub.Allow.Add("$JS.API.CONSUMER.CREATE.results.*." + teamSubject)
-	userClaim.Pub.Allow.Add("$JS.API.CONSUMER.MSG.NEXT.results.*")
-	userClaim.Pub.Allow.Add("$JS.API.CONSUMER.DELETE.results.*")
 
-	// The consumer wildcards above would otherwise match the server's sink consumer
-	userClaim.Pub.Deny.Add("$JS.API.CONSUMER.MSG.NEXT.results." + resultsSinkConsumer)
-	userClaim.Pub.Deny.Add("$JS.API.CONSUMER.DELETE.results." + resultsSinkConsumer)
+	// The consumer name wildcard above would otherwise allow updating the server's sink consumer
 	userClaim.Pub.Deny.Add("$JS.API.CONSUMER.CREATE.results." + resultsSinkConsumer)
 	userClaim.Pub.Deny.Add("$JS.API.CONSUMER.CREATE.results." + resultsSinkConsumer + ".>")
 

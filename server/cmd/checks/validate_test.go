@@ -56,6 +56,17 @@ func TestValidate(t *testing.T) {
 		}
 	})
 
+	t.Run("InvalidName", func(t *testing.T) {
+		err := checks.Validate(natsServerAddress, "", "web.http")
+		if err == nil {
+			t.Fatal("Expected error")
+		}
+
+		if !strings.Contains(err.Error(), `invalid check name "web.http"`) {
+			t.Fatalf("Got wrong error message: '%v'", err.Error())
+		}
+	})
+
 	t.Run("NoNats", func(t *testing.T) {
 		err := checks.Validate("DNE", "", checkName)
 
